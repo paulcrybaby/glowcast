@@ -1,9 +1,11 @@
 """Frame source for LG webOS TVs, reusing Home Assistant's webostv pairing."""
 
 import asyncio
+import base64
 import dataclasses
 import io
 import logging
+import re
 import math
 import statistics
 from collections.abc import Mapping
@@ -103,6 +105,21 @@ CAPTURE_PAYLOAD = {
     "height": 540,
 }
 
+# Legacy webOS 4 capture: SSAP tv/executeOneShot on webOS 4.10.2 drops width/height
+# and fails with CAPTURE_ERROR_03; the explicit old service writes a file and
+# returns no imageUri. Read that file over the TV's telnet root shell (local
+# workaround, not for upstream).
+LEGACY_CAPTURE_URI = "com.webos.service.tv.capture/executeOneShot"
+LEGACY_CAPTURE_PATH = "/tmp/glowcast_capture.jpg"
+LEGACY_CAPTURE_PAYLOAD = {
+    "path": LEGACY_CAPTURE_PATH,
+    "method": "DISPLAY",
+    "format": "JPG",
+    "width": 960,
+    "height": 540,
+}
+TELNET_PORT = 23
+
 
 class WebOsFrameSource:
     """Captures the TV picture through webOS's local screenshot call."""
@@ -115,6 +132,7 @@ class WebOsFrameSource:
         self._hass = hass
         self._unique_id = unique_id
         self._client: WebOsClient | None = None
+        self._host: str | None = None
         self._watcher: asyncio.Task[None] | None = None
         self._last_on = False
         self._lost = False
@@ -132,6 +150,7 @@ class WebOsFrameSource:
                 "The TV is not set up in the LG webOS TV integration (or not loaded)"
             )
 
+        self._host = entry.data[CONF_HOST]
         client = WebOsClient(
             entry.data[CONF_HOST],
             client_key=entry.data[CONF_CLIENT_SECRET],
@@ -189,8 +208,11 @@ class WebOsFrameSource:
             async with asyncio.timeout(CAPTURE_TIMEOUT):
                 if client.connection is None:
                     await self._async_wait_for_reconnect(client)
-                response = await client.request(CAPTURE_URI, CAPTURE_PAYLOAD)
-                data = await self._async_download(response["imageUri"])
+                try:
+                    response = await client.request(CAPTURE_URI, CAPTURE_PAYLOAD)
+                    data = await self._async_download(response["imageUri"])
+                except (WebOsTvResponseTypeError, WebOsTvError):
+                    data = await self._async_capture_legacy(client)
                 return await self._hass.async_add_executor_job(_decode_with_facts, data)
         except TimeoutError:
             reason = "The capture timed out"
@@ -274,6 +296,51 @@ class WebOsFrameSource:
         async with session.get(url, ssl=False) as response:
             response.raise_for_status()
             return await response.read()
+
+    async def _async_capture_legacy(self, client: WebOsClient) -> bytes:
+        """Capture through the old webOS 4 service and read its file via telnet."""
+        response = await client.request(LEGACY_CAPTURE_URI, LEGACY_CAPTURE_PAYLOAD)
+        if not response.get("returnValue", False):
+            raise WebOsTvError("legacy capture failed")
+        return await self._async_telnet_base64(LEGACY_CAPTURE_PATH)
+
+    async def _async_telnet_base64(self, path: str) -> bytes:
+        """Read a file from the TV's root telnet shell as base64."""
+        host = self._host
+        if not host:
+            raise OSError("No TV host")
+        reader, writer = await asyncio.open_connection(host, TELNET_PORT)
+        try:
+            # Drain the login/prompt banner.
+            with suppress(Exception):
+                await asyncio.wait_for(reader.readuntil(b"# "), 1.0)
+            writer.write(f"base64 {path}\n".encode())
+            await writer.drain()
+            chunks = b""
+            while True:
+                chunk = await asyncio.wait_for(reader.read(8192), 1.0)
+                if not chunk:
+                    break
+                chunks += chunk
+                if b"~ #" in chunks:
+                    break
+            start = chunks.find(b"/9j/")
+            if start < 0:
+                raise ValueError("No JPEG in telnet answer")
+            end = chunks.find(b"~ #", start)
+            body = chunks[start:end if end > 0 else None]
+            body = re.sub(rb"[^A-Za-z0-9+/=]", b"", body)
+            raw = base64.b64decode(body)
+            if not raw.startswith(b"\xff\xd8"):
+                raise ValueError("Telnet answer is not a JPEG")
+            return raw
+        finally:
+            with suppress(Exception):
+                writer.write(b"exit\n")
+                await writer.drain()
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
 
     async def _async_state_updated(self, state: WebOsTvState) -> None:
         """Remember the TV's power state from real updates.
